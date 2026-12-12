@@ -6,6 +6,7 @@ import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import reactor.netty.resources.ConnectionProvider
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
@@ -54,11 +55,18 @@ class PaymentAccountsConfig {
             .onEach(::println)
     }
 
+    @Bean(destroyMethod = "dispose")
+    fun paymentConnections(accounts: List<PaymentAccountProperties>): ConnectionProvider =
+        ConnectionProvider.builder("payment-provider")
+            .maxConnections(accounts.sumOf { it.parallelRequests })
+            .build()
+
     @Bean
     fun accountAdapters(
         paymentAccountProperties: List<PaymentAccountProperties>,
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         paymentMetrics: PaymentMetrics,
+        paymentConnections: ConnectionProvider,
     ): List<PaymentExternalSystemAdapter> = paymentAccountProperties.map {
         PaymentExternalSystemAdapterImpl(
             properties = it,
@@ -66,6 +74,7 @@ class PaymentAccountsConfig {
             paymentProviderHostPort = paymentProviderHostPort,
             token = token,
             paymentMetrics = paymentMetrics,
+            paymentConnections = paymentConnections,
         )
     }
 }
