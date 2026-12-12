@@ -1,13 +1,14 @@
-### Run case 8 locally with PAYMENT_ACCOUNTS=acc-9
+### Run case 9 locally with PAYMENT_ACCOUNTS=acc-12
+# @timeout 300
 POST http://localhost:1234/test/run
 Content-Type: application/json
 
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "ratePerSecond": 100,
-  "testCount": 5000,
-  "processingTimeMillis": 20000
+  "ratePerSecond": 1000,
+  "testCount": 200000,
+  "processingTimeMillis": 50000
 }
 
 ### Stop running test to save time and resources

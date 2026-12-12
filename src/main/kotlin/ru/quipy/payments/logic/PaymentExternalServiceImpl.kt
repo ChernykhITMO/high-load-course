@@ -2,20 +2,25 @@ package ru.quipy.payments.logic
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.reactor.awaitSingle
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
+import org.springframework.http.client.reactive.ReactorClientHttpConnector
+import org.springframework.web.reactive.function.client.WebClient
+import org.springframework.web.util.UriComponentsBuilder
+import reactor.netty.http.HttpProtocol
+import reactor.netty.http.client.HttpClient
+import reactor.netty.resources.ConnectionProvider
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.io.IOException
-import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.*
-import java.util.concurrent.Semaphore
-import java.util.concurrent.TimeUnit
 
 
 // Advice: always treat time as a Duration
@@ -25,12 +30,12 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentProviderHostPort: String,
     private val token: String,
     private val paymentMetrics: PaymentMetrics,
+    paymentConnections: ConnectionProvider,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
 
-        val emptyBody = RequestBody.create(null, ByteArray(0))
         val mapper = ObjectMapper().registerKotlinModule()
         private const val RESPONSE_GRACE_MILLIS = 200L
         private const val ACC_9_OUTGOING_RATE_LIMIT_PER_SEC = 110
@@ -48,16 +53,20 @@ class PaymentExternalSystemAdapterImpl(
     }
     private val parallelRequests = properties.parallelRequests
 
-    private val client = OkHttpClient.Builder()
-        .retryOnConnectionFailure(providerAttemptTimeoutMillis == null)
+    private val client = WebClient.builder()
+        .clientConnector(ReactorClientHttpConnector(
+            HttpClient.create(paymentConnections)
+                .protocol(HttpProtocol.H2C, HttpProtocol.HTTP11)
+                .disableRetry(providerAttemptTimeoutMillis != null)
+        ))
         .build()
     private val rateLimiter = SlidingWindowRateLimiter(
         rate = rateLimitPerSec.toLong(),
         window = Duration.ofSeconds(1)
     )
-    private val semaphore = Semaphore(parallelRequests, true)
+    private val semaphore = Semaphore(parallelRequests)
 
-    override fun performPaymentAsync(
+    override suspend fun performPaymentAsync(
         paymentId: UUID,
         amount: Int,
         paymentStartedAt: Long,
@@ -74,15 +83,20 @@ class PaymentExternalSystemAdapterImpl(
         val transactionId = UUID.randomUUID()
 
         try {
-            val request = Request.Builder().run {
-                url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount")
-                post(emptyBody)
-            }.build()
+            val requestUri = UriComponentsBuilder
+                .fromUriString("http://$paymentProviderHostPort/external/process")
+                .queryParam("serviceName", serviceName)
+                .queryParam("token", token)
+                .queryParam("accountName", accountName)
+                .queryParam("transactionId", transactionId)
+                .queryParam("paymentId", paymentId)
+                .queryParam("amount", amount)
+                .build().encode().toUri()
 
             var retryAfter: PaymentCallOutcome? = null
             repeat(3) { attempt ->
                 if (attempt > 0) {
-                    Thread.sleep(50L * attempt)
+                    delay(50L * attempt)
                 }
 
                 val submittedTransactionId = transactionId.takeIf { attempt > 0 && providerAttemptTimeoutMillis != null }
@@ -91,13 +105,16 @@ class PaymentExternalSystemAdapterImpl(
                 }
 
                 val semaphoreWaitMillis = (waitUntilMillis - now()).coerceAtLeast(0L)
-                if (!semaphore.tryAcquire(semaphoreWaitMillis, TimeUnit.MILLISECONDS)) {
-                    rejectIfTooLate(paymentId, paymentStartedAt, deadline, submittedTransactionId)
-                    return
-                }
-
+                var acquired = false
                 try {
-                    if (!rateLimiter.tickBlocking(waitUntilMillis)) {
+                    if (withTimeoutOrNull(semaphoreWaitMillis) {
+                            semaphore.acquire()
+                            acquired = true
+                        } == null) {
+                        rejectIfTooLate(paymentId, paymentStartedAt, deadline, submittedTransactionId)
+                        return
+                    }
+                    if (!rateLimiter.tickSuspend(waitUntilMillis)) {
                         rejectIfTooLate(paymentId, paymentStartedAt, deadline, submittedTransactionId)
                         return
                     }
@@ -124,28 +141,30 @@ class PaymentExternalSystemAdapterImpl(
                         minOf(it, (remainingMillis - RESPONSE_GRACE_MILLIS).coerceAtLeast(1L))
                     }
                     val requestWithTimeout = providerTimeoutMillis?.let {
-                        val url = request.url.newBuilder()
-                            .addQueryParameter("timeout", Duration.ofMillis(it).toString())
-                            .build()
-                        request.newBuilder().url(url).build()
-                    } ?: request
+                        UriComponentsBuilder.fromUri(requestUri)
+                            .queryParam("timeout", Duration.ofMillis(it).toString())
+                            .build(true).toUri()
+                    } ?: requestUri
                     val clientTimeoutMillis = providerTimeoutMillis?.let {
                         minOf(remainingMillis, it + RESPONSE_GRACE_MILLIS)
                     } ?: remainingMillis
-                    val call = client.newCall(requestWithTimeout)
-                    call.timeout().timeout(clientTimeoutMillis, TimeUnit.MILLISECONDS)
 
                     paymentMetrics.recordOutgoing(accountName, retryAfter)
                     val startedAt = System.nanoTime()
                     val (status, body) = try {
-                        call.execute().use { response ->
-                            val responseBody = response.body?.string()
+                        val response = withTimeoutOrNull(clientTimeoutMillis) {
+                            client.post().uri(requestWithTimeout)
+                                .exchangeToMono { it.toEntity(String::class.java) }
+                                .awaitSingle()
+                        } ?: throw SocketTimeoutException("Payment call deadline exceeded")
+                        run {
+                            val responseBody = response.body
                             val body = try {
                                 mapper.readValue(responseBody, ExternalSysResponse::class.java)
                                     ?: throw IOException("Null payment provider response")
                             } catch (e: Exception) {
                                 logger.error(
-                                    "[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.code}, reason: ${e.message}",
+                                    "[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.statusCode.value()}, reason: ${e.message}",
                                     e,
                                 )
                                 ExternalSysResponse(
@@ -155,10 +174,12 @@ class PaymentExternalSystemAdapterImpl(
                                     e.message,
                                 )
                             }
-                            response.code to body
+                            response.statusCode.value() to body
                         }
-                    } catch (e: IOException) {
-                        val timedOut = e is SocketTimeoutException || (e is InterruptedIOException && call.isCanceled())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val timedOut = e is SocketTimeoutException
                         paymentMetrics.recordCallDuration(
                             accountName,
                             if (timedOut) PaymentCallOutcome.CLIENT_TIMEOUT else PaymentCallOutcome.FAILED,
@@ -200,9 +221,11 @@ class PaymentExternalSystemAdapterImpl(
                     )
                     return
                 } finally {
-                    semaphore.release()
+                    if (acquired) semaphore.release()
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             when (e) {
                 is SocketTimeoutException -> {

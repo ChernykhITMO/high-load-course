@@ -7,7 +7,7 @@ import io.micrometer.core.instrument.Timer
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Component
 import java.time.Duration
-import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class PaymentCallOutcome(val tag: String, val retryable: Boolean = false) {
     SUCCESS("success"),
@@ -105,11 +105,9 @@ class PaymentMetrics(
         counter.increment()
     }
 
-    fun monitorQueue(executor: ThreadPoolExecutor) {
-        Gauge.builder("shop.payment.queue.size", executor) { pool ->
-            pool.queue.size.toDouble()
-        }
-            .description("Payment tasks waiting in the executor queue")
+    fun monitorQueue(queuedTasks: AtomicInteger) {
+        Gauge.builder("shop.payment.queue.size", queuedTasks) { it.get().toDouble() }
+            .description("Payment tasks waiting in the queue")
             .tag("service", serviceName)
             .register(registry)
     }

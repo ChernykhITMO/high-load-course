@@ -33,7 +33,7 @@ class SlidingWindowRateLimiter(
         }
     }
 
-    fun tickBlocking(deadlineMillis: Long): Boolean {
+    suspend fun tickSuspend(deadlineMillis: Long): Boolean {
         while (true) {
             val remainingMillis =
                 deadlineMillis - System.currentTimeMillis()
@@ -46,7 +46,7 @@ class SlidingWindowRateLimiter(
                 return true
             }
 
-            Thread.sleep(minOf(10L, remainingMillis))
+            delay(minOf(10L, remainingMillis))
         }
     }
 
